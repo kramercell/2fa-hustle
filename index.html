@@ -30,6 +30,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  touch-action: manipulation;
 }
 
 /* CRT scanline overlay */
@@ -372,7 +373,7 @@ body.mobile .btn-row .btn { width: 100%; padding: 16px; font-size: 1rem; }
 <div class="screen active" id="s-home">
   <div class="brand">
     <h1>2FA <em>Hustle</em></h1>
-    <p>locked out</p>
+    <p>never locked out</p>
   </div>
   <div class="modes">
     <div class="mc" data-shortcut="1" onclick="startTfa(Infinity)">
@@ -396,6 +397,8 @@ body.mobile .btn-row .btn { width: 100%; padding: 16px; font-size: 1rem; }
       <div class="desc">Code hides after 0.4 seconds. Good luck.</div>
     </div>
   </div>
+  <div id="lb-preview-home"></div>
+  <button class="btn btn-ghost" onclick="lbOpen()">[ Leaderboard ]</button>
   <p class="hint desktop-hint">
     <strong>NumPad keys only</strong> &nbsp;·&nbsp; NumLock must be ON<br>
     NumPad 1–4 then <strong>↵ Enter</strong> to select
@@ -445,12 +448,13 @@ body.mobile .btn-row .btn { width: 100%; padding: 16px; font-size: 1rem; }
     </div>
     <table id="lb-table">
       <thead><tr>
-        <th>#</th><th>NAME</th><th>DIFF</th><th>CODES</th><th>TIME</th><th>ERRORS</th><th>DATE</th>
+        <th>#</th><th>NAME</th><th>DIFF</th><th>INPUT</th><th>CODES</th><th>TOTAL</th><th>AVG</th><th>ERR</th><th>PEEKS</th><th>DATE</th>
       </tr></thead>
       <tbody id="lb-rows"></tbody>
     </table>
     <div id="lb-status">Loading...</div>
-    <button class="btn btn-ghost" id="lb-close" onclick="lbClose()">← Back to Results</button>
+    <p class="hint" style="font-size:.65rem">Ranked by: total time + 2s per error + 5s per peek &nbsp;·&nbsp; 8/8 runs only</p>
+    <button class="btn btn-ghost" id="lb-close" onclick="lbClose()">← Back</button>
   </div>
 </div>
 
@@ -546,6 +550,7 @@ function show(id) {
 
 function showHome() {
   show('s-home');
+  lbLoadPreview();
   if (!isMobile) {
     screenKeyHandler = makeNavHandler('s-home', {
       '1': () => startTfa(Infinity),
@@ -880,6 +885,7 @@ function endGame(aborted = false) {
     avgTime:         G.codeTimes.length ? Math.round(G.codeTimes.reduce((a,b) => a+b,0) / G.codeTimes.length) : 0,
     errors:          G.totalErrors,
     peeks:           G.peeks,
+    input:           isMobile ? 'touch' : 'keyboard',
     ts:              G.startTime,
   };
   _lbSubmitted = false;
@@ -922,16 +928,24 @@ function diffBadge(diff) {
   return `<span class="lb-diff-badge ${cls}">${escHtml(diff)}</span>`;
 }
 
+function lbRankScore(r) {
+  // Lower = better. Penalise errors (2 s each) and peeks (5 s each).
+  return r.totalTime + (r.errors || 0) * 2000 + (r.peeks || 0) * 5000;
+}
+
 async function lbFetchAll(force) {
   if (!_db) return [];
   if (!_lbFetchPromise || force) {
     _lbFetchPromise = _db.ref('scores_2fa').once('value').then(snap => {
-      const all = [];
-      snap.forEach(child => all.push({ key: child.key, ...child.val() }));
-      const byTs = {};
-      all.forEach(r => { if (!byTs[r.ts]) byTs[r.ts] = r; });
-      const rows = Object.values(byTs);
-      rows.sort((a, b) => b.codesCompleted - a.codesCompleted || a.totalTime - b.totalTime);
+      const rows = [];
+      snap.forEach(child => rows.push({ key: child.key, ...child.val() }));
+      rows.sort((a, b) => {
+        const aFull = a.codesCompleted === 8, bFull = b.codesCompleted === 8;
+        if (aFull !== bFull) return aFull ? -1 : 1;
+        return aFull
+          ? lbRankScore(a) - lbRankScore(b)
+          : b.codesCompleted - a.codesCompleted || lbRankScore(a) - lbRankScore(b);
+      });
       return rows;
     });
   }
@@ -952,8 +966,9 @@ async function lbLoad(force) {
     <div class="lb-podium ${i===0?'rank-1':''}">
       <div class="lb-medal">${medals[i]}</div>
       <div class="lb-pname">${escHtml(r.name||'—')}</div>
+      <div class="lb-pstat">${diffBadge(r.difficulty||'—')} &nbsp; ${r.input||'—'}</div>
       <div class="lb-pstat">${r.codesCompleted}/8 &nbsp;·&nbsp; ${fmtTime(r.totalTime)}</div>
-      <div class="lb-pstat">${escHtml(r.difficulty||'—')}</div>
+      <div class="lb-pstat">${r.errors||0} err &nbsp;·&nbsp; ${r.peeks||0} peek</div>
     </div>`).join('');
 
   const myTs = _lbScore?.ts;
@@ -962,32 +977,36 @@ async function lbLoad(force) {
       <td class="lb-rank">${i<3?medals[i]:i+1}</td>
       <td>${escHtml(r.name||'—')}</td>
       <td>${diffBadge(r.difficulty||'—')}</td>
+      <td style="color:var(--dim);font-size:.7rem">${r.input||'—'}</td>
       <td>${r.codesCompleted}/8</td>
       <td>${fmtTime(r.totalTime)}</td>
-      <td>${r.errors??'—'}</td>
+      <td>${fmtTime(r.avgTime||0)}</td>
+      <td>${r.errors??0}</td>
+      <td>${r.peeks??0}</td>
       <td>${fmtDate(r.ts)}</td>
     </tr>`).join('');
 }
 
 async function lbLoadPreview() {
-  const el = document.getElementById('lb-preview');
-  if (!_db || !el) return;
+  if (!_db) return;
   try {
     const rows = await lbFetchAll(false);
-    if (!rows.length) { el.textContent = ''; return; }
     const medals = ['🥇','🥈','🥉'];
-    el.innerHTML = rows.slice(0,3).map((r,i) =>
+    const html = rows.length ? rows.slice(0,3).map((r,i) =>
       `${medals[i]} ${escHtml(r.name||'—')} &nbsp; ${r.codesCompleted}/8 &nbsp; ${fmtTime(r.totalTime)} &nbsp; <span style="opacity:.6">${escHtml(r.difficulty||'')}</span>`
-    ).join('<br>');
+    ).join('<br>') : '';
+    ['lb-preview','lb-preview-home'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = html;
+    });
   } catch(e) { /* silent */ }
 }
 
 function lbOpen() {
-  if (!_lbScore) return;
   _lbSubmitted = false;
   document.getElementById('lb-name').value = '';
   document.getElementById('lb-submit').disabled = false;
-  document.getElementById('lb-name-row').style.display = '';
+  document.getElementById('lb-name-row').style.display = _lbScore ? '' : 'none';
   document.getElementById('lb-status').textContent = '';
   document.getElementById('lb-overlay').classList.add('open');
   lbLoad(true);
